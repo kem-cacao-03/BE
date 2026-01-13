@@ -5,12 +5,16 @@ import motor.motor_asyncio
 import os
 from dotenv import load_dotenv
 from datetime import datetime
+import certifi
 
 load_dotenv()
 app = FastAPI(title="Hệ thống sinh Test Case Mobile")
 
-# Kết nối MongoDB
-client = motor.motor_asyncio.AsyncIOMotorClient(os.getenv("MONGODB_URI"))
+# Kết nối MongoDB Atlas với SSL certificate
+client = motor.motor_asyncio.AsyncIOMotorClient(
+    os.getenv("MONGODB_URI"),
+    tlsCAFile=certifi.where()  # Sử dụng certificate từ certifi
+)
 db = client[os.getenv("MONGODB_DATABASE")]
 
 
@@ -24,7 +28,9 @@ class TestCase(BaseModel):
     test_data: str
     expected_result: str
     priority: str
-    platform: str  # iOS/Android [cite: 18]
+    platform: str  # iOS/Android
+    request_id: Optional[str] = None  # Liên kết với RequestHistory
+    model_name: Optional[str] = None  # GPT/Gemini/Claude
     created_at: datetime = Field(default_factory=datetime.now)
 
 
@@ -132,6 +138,11 @@ async def generate_testcase(request: FeatureRequest):
             {"$set": {"status": "Success"}}
         )
         
+        # 7. Convert ObjectId to string để có thể serialize JSON
+        for tc in all_test_cases:
+            if "_id" in tc:
+                tc["_id"] = str(tc["_id"])
+        
         return {
             "status": "success",
             "request_id": request_id,
@@ -152,32 +163,89 @@ async def generate_testcase(request: FeatureRequest):
         )
 
 
-# Endpoint xem lịch sử yêu cầu [cite: 41, 74]
+# Endpoint xem lịch sử yêu cầu
 @app.get("/history")
 async def get_history():
-    cursor = db.testcases.find().sort("created_at", -1)
+    """Lấy danh sách lịch sử yêu cầu (RequestHistory)"""
+    cursor = db.request_history.find().sort("timestamp", -1)
     history = await cursor.to_list(length=100)
-    for item in history:
-        item["_id"] = str(item["_id"])
-    return history
+    
+    return [
+        {
+            "id": str(item["_id"]),
+            "user_id": item.get("user_id"),
+            "input_description": item.get("input_description"),
+            "status": item.get("status"),
+            "is_favorite": item.get("is_favorite"),
+            "timestamp": item.get("timestamp")
+        }
+        for item in history
+    ]
 
 
+@app.get("/testcases/request/{request_id}")
+async def get_testcases_by_request(request_id: str):
+    """Lấy danh sách test cases theo request_id"""
+    cursor = db.testcases.find({"request_id": request_id}).sort("created_at", -1)
+    testcases = await cursor.to_list(length=100)
+    
+    return [
+        {
+            "id": tc.get("id"),
+            "_id": str(tc["_id"]),
+            "title": tc.get("title"),
+            "description": tc.get("description"),
+            "preconditions": tc.get("preconditions"),
+            "steps": tc.get("steps"),
+            "test_data": tc.get("test_data"),
+            "expected_result": tc.get("expected_result"),
+            "priority": tc.get("priority"),
+            "platform": tc.get("platform"),
+            "request_id": tc.get("request_id"),
+            "model_name": tc.get("model_name"),
+            "created_at": tc.get("created_at")
+        }
+        for tc in testcases
+    ]
+
+
+@app.get("/testcases/{testcase_id}")
+async def get_testcase_by_id(testcase_id: str):
+    """Lấy thông tin test case theo ID"""
+    try:
+        testcase = await db.testcases.find_one({"_id": ObjectId(testcase_id)})
+    except:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="TestCase ID không hợp lệ"
+        )
+    
+    if not testcase:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy test case"
+        )
+    
+    testcase["_id"] = str(testcase["_id"])
+    return testcase
 # ==================== USER MANAGEMENT ====================
 
 from pydantic import EmailStr
-from passlib.context import CryptContext
+import bcrypt
 from fastapi import HTTPException, status
-
-# Password hashing
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 
 def hash_password(password: str) -> str:
-    return pwd_context.hash(password)
+    # Bcrypt chỉ hỗ trợ tối đa 72 bytes
+    password_bytes = password.encode('utf-8')[:72]
+    salt = bcrypt.gensalt()
+    return bcrypt.hashpw(password_bytes, salt).decode('utf-8')
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    return pwd_context.verify(plain_password, hashed_password)
+    # Bcrypt chỉ hỗ trợ tối đa 72 bytes
+    password_bytes = plain_password.encode('utf-8')[:72]
+    return bcrypt.checkpw(password_bytes, hashed_password.encode('utf-8'))
 
 
 # User Models
